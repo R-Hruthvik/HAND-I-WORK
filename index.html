@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HAND-I-WORK 3D</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+            "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+        }
+    }
+    </script>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+
+    <link rel="stylesheet" href="main.css">
+</head>
+<body>
+
+<!-- Loading screen -->
+<div id="loader">
+    <div id="loader-ring"></div>
+    <h2>Initializing</h2>
+    <p id="loader-sub">loading hand model...</p>
+</div>
+
+<!-- UI layer -->
+<div id="ui-layer">
+
+    <!-- Top bar -->
+    <div id="topbar">
+        <div id="brand">
+            <div id="brand-title">HAND-I<span>-WORK</span> 3D</div>
+            <div id="status-row">
+                <div class="status-chip" id="fps-chip">
+                    <span class="dot"></span>
+                    <span id="fps-val">–</span> fps
+                </div>
+                <div class="status-chip" id="gesture-chip">
+                    <span class="dot"></span>
+                    <span id="gesture-val">no hand</span>
+                </div>
+                <div class="status-chip" id="hand-chip" style="display:none">
+                    <span class="dot active"></span>
+                    <span id="hand-val">–</span>
+                </div>
+            </div>
+        </div>
+
+        <div id="gesture-guide" class="panel">
+            <div class="guide-title">Controls</div>
+            <div class="gesture-row">
+                <span class="gesture-icon">👆</span>
+                <span class="gesture-desc">Point to select</span>
+                <span class="gesture-key">open palm</span>
+            </div>
+            <div class="gesture-row">
+                <span class="gesture-icon">👌</span>
+                <span class="gesture-desc">Move selected</span>
+                <span class="gesture-key">pinch</span>
+            </div>
+            <div class="gesture-row">
+                <span class="gesture-icon">🖱</span>
+                <span class="gesture-desc">Click to select</span>
+                <span class="gesture-key">mouse</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Object library -->
+    <div id="library" class="panel">
+        <div id="library-label">Spawn</div>
+
+        <button class="obj-btn" onclick="spawnObject('cube')">
+            <div class="obj-icon"><div class="shape-cube"></div></div>
+            <span class="obj-label">Cube</span>
+        </button>
+        <button class="obj-btn" onclick="spawnObject('sphere')">
+            <div class="obj-icon"><div class="shape-sphere"></div></div>
+            <span class="obj-label">Sphere</span>
+        </button>
+        <button class="obj-btn" onclick="spawnObject('cone')">
+            <div class="obj-icon"><div class="shape-cone"></div></div>
+            <span class="obj-label">Cone</span>
+        </button>
+        <button class="obj-btn" onclick="spawnObject('torus')">
+            <div class="obj-icon"><div class="shape-torus"></div></div>
+            <span class="obj-label">Torus</span>
+        </button>
+        <button class="obj-btn" onclick="spawnObject('diamond')">
+            <div class="obj-icon"><div class="shape-gem"></div></div>
+            <span class="obj-label">Gem</span>
+        </button>
+        <button class="obj-btn" onclick="spawnObject('star')">
+            <div class="obj-icon"><div class="shape-star">★</div></div>
+            <span class="obj-label">Star</span>
+        </button>
+    </div>
+
+    <!-- Webcam PiP -->
+    <div id="webcam-pip">
+        <canvas id="webcam-canvas"></canvas>
+        <div id="pip-label">live · hand cam</div>
+        <div id="pip-hand-status"></div>
+    </div>
+
+    <!-- Throw power indicator -->
+    <div id="throw-indicator">
+        <div id="throw-label">throw power</div>
+        <div id="throw-bar-track"><div id="throw-bar-fill"></div></div>
+    </div>
+
+    <!-- Bottom HUD -->
+    <div id="hud-bottom">
+        <div id="obj-count-chip">0 objects</div>
+        <div id="selected-chip">— none selected</div>
+    </div>
+
+    <!-- Notification area -->
+    <div id="notif"></div>
+
+</div>
+
+<!-- Three.js canvas mount -->
+<div id="canvas-container"></div>
+<video id="video-input" playsinline></video>
+
+<script type="module" src="app.js"></script>
+
+</body>
+</html>
