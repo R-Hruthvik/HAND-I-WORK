@@ -11,8 +11,6 @@ export function updateGestureUI(gesture, handedness, handState) {
     const handVal = document.getElementById('hand-val');
     const pip     = document.getElementById('pip-hand-status');
 
-    // Safety: if DOM elements are missing, silently skip to prevent
-    // exceptions from cascading into the onResults catch block.
     if (!chip || !val) return;
 
     if (!gesture || !handState || !handState.detected) {
@@ -61,7 +59,7 @@ export function updateHUD() {
 let _notifTimer = null;
 export function notify(msg) {
     const area = document.getElementById('notif');
-    if (!area) return; // Safety: DOM not ready
+    if (!area) return;
     const el   = document.createElement('div');
     el.className    = 'notif-msg';
     el.textContent  = msg;
@@ -70,34 +68,114 @@ export function notify(msg) {
 }
 
 // ─────────────────────────────────────────────
+//  RATE-LIMITED FILE LOGGING ENGINE
+// ─────────────────────────────────────────────
+const MAX_LOGS_PER_SECOND = 2;
+let logsSentInCurrentWindow = 0;
+let suppressedCount = 0;
+
+// Save original console methods to bypass hooks and prevent infinite recursion
+const originalConsoleLog = console.log;
+const originalConsoleError = console.error;
+const originalConsoleWarn = console.warn;
+
+// Rolling window reset every 1 second
+setInterval(() => {
+    if (suppressedCount > 0) {
+        sendToServer(`[SUPPRESSED] ${suppressedCount} duplicate/spam logs omitted in the last second`, 'WARN');
+        suppressedCount = 0;
+    }
+    logsSentInCurrentWindow = 0;
+}, 1000);
+
+function sendToServer(msg, tag = 'INFO') {
+    const timestamp = new Date().toISOString();
+    const formattedLog = `[${timestamp}] [${tag}] ${msg}`;
+    
+    fetch('http://localhost:3001/log', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: formattedLog
+    }).catch(err => {
+        // Fallback directly to the original console warn to avoid infinite loop recursion
+        originalConsoleWarn.call(console, '[Logger Server Offline] Fallback log:', formattedLog);
+    });
+}
+
+// ─────────────────────────────────────────────
 //  ON-SCREEN ERROR DISPLAY
 // ─────────────────────────────────────────────
 let _errorTimer = null;
 export function showError(err) {
     const el = document.getElementById('error-display');
-    if (!el) return;
     const msg = err?.message || String(err);
-    el.textContent = '⚠ ' + msg;
-    el.style.display = 'block';
-    clearTimeout(_errorTimer);
-    _errorTimer = setTimeout(() => { el.style.display = 'none'; }, 5000);
+    const stack = err?.stack || '';
+    
+    if (el) {
+        el.textContent = '⚠ ' + msg;
+        el.style.display = 'block';
+        clearTimeout(_errorTimer);
+        _errorTimer = setTimeout(() => { el.style.display = 'none'; }, 5000);
+    }
+
+    // Log to standard browser console
+    originalConsoleError.call(console, '[showError]', err);
+
+    // Rate-limited send to file server
+    if (logsSentInCurrentWindow < MAX_LOGS_PER_SECOND) {
+        logsSentInCurrentWindow++;
+        sendToServer(`${msg}\n${stack}`, 'ERROR');
+    } else {
+        suppressedCount++;
+    }
 }
 
 // ─────────────────────────────────────────────
-//  DEBUG LOGGER — shows on-screen panel
+//  DEBUG LOGGER
 // ─────────────────────────────────────────────
-let _logCount = 0;
 export function dlog(...args) {
-    const el = document.getElementById('debug-log');
-    if (!el) { console.log('[dlog]', ...args); return; }
-    el.style.display = 'block';
-    _logCount++;
-    const timestamp = performance.now().toFixed(1);
     const msg = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
-    const line = document.createElement('div');
-    line.textContent = `[${timestamp}] ${msg}`;
-    el.appendChild(line);
-    if (el.children.length > 60) el.removeChild(el.firstChild);
-    el.scrollTop = el.scrollHeight;
-    console.log(`[${timestamp}]`, ...args);
+    
+    // Log to standard developer console
+    originalConsoleLog.call(console, '[dlog]', ...args);
+
+    if (logsSentInCurrentWindow < MAX_LOGS_PER_SECOND) {
+        logsSentInCurrentWindow++;
+        sendToServer(msg, 'INFO');
+    } else {
+        suppressedCount++;
+    }
 }
+
+// ─────────────────────────────────────────────
+//  GLOBAL ERROR HOOKS & CONSOLE INTERCEPTORS
+// ─────────────────────────────────────────────
+window.addEventListener('error', (e) => {
+    showError(e.error || e.message);
+});
+window.addEventListener('unhandledrejection', (e) => {
+    showError(e.reason);
+});
+
+// Intercept all manual console.error and console.warn calls
+console.error = function(...args) {
+    originalConsoleError.apply(console, args);
+    const msg = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
+    if (logsSentInCurrentWindow < MAX_LOGS_PER_SECOND) {
+        logsSentInCurrentWindow++;
+        sendToServer(msg, 'CONSOLE-ERROR');
+    } else {
+        suppressedCount++;
+    }
+};
+
+console.warn = function(...args) {
+    originalConsoleWarn.apply(console, args);
+    const msg = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
+    if (logsSentInCurrentWindow < MAX_LOGS_PER_SECOND) {
+        logsSentInCurrentWindow++;
+        sendToServer(msg, 'CONSOLE-WARN');
+    } else {
+        suppressedCount++;
+    }
+};
