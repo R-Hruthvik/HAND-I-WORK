@@ -114,6 +114,7 @@ body {
 }
 .status-chip.active .dot { background: var(--green); box-shadow: 0 0 6px var(--green); }
 .status-chip.fist .dot { background: var(--red); box-shadow: 0 0 6px var(--red); }
+.status-chip.fist { border-color: var(--red); }
 .status-chip.pinch .dot { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
 .status-chip.point .dot { background: var(--cyan); box-shadow: 0 0 6px var(--cyan); }
 .status-chip.open .dot { background: var(--green); box-shadow: 0 0 6px var(--green); }
@@ -122,30 +123,30 @@ body {
 /* ── Gesture guide (top right) ── */
 #gesture-guide {
     pointer-events: auto;
-    border-radius: var(--r-lg);
-    padding: 14px 16px;
-    min-width: 200px;
+    border-radius: var(--r-md);
+    padding: 8px 12px;
+    min-width: 140px;
 }
 #gesture-guide .guide-title {
-    font-size: 10px; font-weight: 600;
+    font-size: 9px; font-weight: 600;
     color: var(--text-dim);
     letter-spacing: 0.12em; text-transform: uppercase;
-    margin-bottom: 10px;
+    margin-bottom: 4px;
 }
 .gesture-row {
-    display: flex; align-items: center; gap: 10px;
-    padding: 5px 0;
+    display: flex; align-items: center; gap: 6px;
+    padding: 2px 0;
     border-bottom: 1px solid var(--border);
 }
 .gesture-row:last-child { border-bottom: none; }
 .gesture-icon {
-    font-size: 16px; width: 26px; text-align: center;
+    font-size: 12px; width: 20px; text-align: center;
     flex-shrink: 0;
 }
-.gesture-desc { font-size: 12px; color: var(--text-secondary); }
+.gesture-desc { font-size: 10px; color: var(--text-secondary); }
 .gesture-key {
     margin-left: auto;
-    font-size: 10px; font-family: var(--font-mono);
+    font-size: 8px; font-family: var(--font-mono);
     color: var(--accent); opacity: 0.7;
 }
 

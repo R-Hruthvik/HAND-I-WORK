@@ -50,6 +50,10 @@
                     <span class="dot"></span>
                     <span id="gesture-val">no hand</span>
                 </div>
+                <div class="status-chip" id="gesture-chip-r" style="display:none">
+                    <span class="dot"></span>
+                    <span id="gesture-val-r">–</span>
+                </div>
                 <div class="status-chip" id="hand-chip" style="display:none">
                     <span class="dot active"></span>
                     <span id="hand-val">–</span>
@@ -62,12 +66,27 @@
             <div class="gesture-row">
                 <span class="gesture-icon">👆</span>
                 <span class="gesture-desc">Point to select</span>
-                <span class="gesture-key">open palm</span>
+                <span class="gesture-key">point</span>
             </div>
             <div class="gesture-row">
                 <span class="gesture-icon">👌</span>
-                <span class="gesture-desc">Move selected</span>
+                <span class="gesture-desc">Move selected + throw</span>
                 <span class="gesture-key">pinch</span>
+            </div>
+            <div class="gesture-row">
+                <span class="gesture-icon">🖐</span>
+                <span class="gesture-desc">Rotate held object</span>
+                <span class="gesture-key">open palm (other)</span>
+            </div>
+            <div class="gesture-row">
+                <span class="gesture-icon">🤏</span>
+                <span class="gesture-desc">Scale with both hands</span>
+                <span class="gesture-key">both pinch</span>
+            </div>
+            <div class="gesture-row">
+                <span class="gesture-icon">✊</span>
+                <span class="gesture-desc">Delete selected / all</span>
+                <span class="gesture-key">fist</span>
             </div>
             <div class="gesture-row">
                 <span class="gesture-icon">🖱</span>
@@ -129,13 +148,39 @@
     <!-- Notification area -->
     <div id="notif"></div>
 
+    <!-- Error display -->
+    <div id="error-display" style="display:none; position:fixed; bottom:70px; left:50%; transform:translateX(-50%); background:#cc3333; color:white; padding:8px 16px; border-radius:8px; font-family:'Space Mono',monospace; font-size:12px; z-index:1000; max-width:80vw; word-break:break-all; box-shadow:0 4px 12px rgba(0,0,0,0.5);"></div>
+
+    <!-- Debug log panel -->
+    <div id="debug-log" style="position:fixed; bottom:70px; left:20px; right:auto; width:350px; max-height:200px; overflow-y:auto; background:rgba(0,0,0,0.85); color:#0f0; font-family:'Space Mono',monospace; font-size:10px; padding:6px 8px; border-radius:6px; z-index:999; border:1px solid #333; display:none;"></div>
+
 </div>
 
 <!-- Three.js canvas mount -->
 <div id="canvas-container"></div>
 <video id="video-input" playsinline></video>
 
-<script type="module" src="app.js"></script>
+<script>
+// Global initialization error handler
+window.addEventListener('error', function(e) {
+    const loader = document.getElementById('loader');
+    if (loader && loader.style.opacity !== '0') {
+        const sub = document.getElementById('loader-sub');
+        if (sub) {
+            sub.innerHTML = 'Initialization error:<br><span style="color:#ff8888">' + (e.message || 'Script load failure') + '</span><br><br>Please try a hard refresh (Ctrl+Shift+R) or clear your browser cache.';
+            sub.style.color = '#ff6b6b';
+        }
+    }
+});
+function handleScriptError() {
+    const sub = document.getElementById('loader-sub');
+    if (sub) {
+        sub.innerHTML = 'Failed to load application modules.<br>Please try a hard refresh (Ctrl+Shift+R) to bypass browser caching.';
+        sub.style.color = '#ff6b6b';
+    }
+}
+</script>
+<script type="module" src="js/main.js" onerror="handleScriptError()"></script>
 
 </body>
 </html>

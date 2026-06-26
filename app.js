@@ -5,43 +5,129 @@ import * as CANNON from 'cannon-es';
 // ─────────────────────────────────────────────
 //  CONSTANTS
 // ─────────────────────────────────────────────
-const HAND_SCALE      = 7;          // world-unit spread of hand
-const HAND_Z_OFFSET   = 1.5;        // how far into scene the hand sits
-const LERP_HAND       = 0.25;       // hand position smoothing
-const LERP_DRAG       = 0.22;       // object-follows-hand smoothing
-const PINCH_ENTER     = 0.05;
-const PINCH_EXIT      = 0.08;
-const GESTURE_HOLD    = 2;
-const MOUSE_HOVER_RADIUS = 2.2;
+const HAND_SCALE           = 7;
+const HAND_Z_OFFSET        = 1.5;
+const LERP_HAND            = 0.45;
+const PINCH_ENTER          = 0.08;
+const PINCH_EXIT           = 0.12;
+const GESTURE_HOLD         = 1;
+const MOUSE_HOVER_RADIUS   = 2.2;
+
+// Spring physics
+const SPRING_STIFFNESS     = 8.0;
+const SPRING_DAMPING       = 4.5;
+const MOVE_GAIN            = 3.0;
+const ROTATION_GAIN        = 2.5;
+
+// Camera tracking
+const CAMERA_TRACK_SPEED   = 0.10;
+const SETTLE_VELOCITY_THR  = 0.1;
+const SETTLE_FRAME_COUNT   = 30;
+
+// Scale limits
+const SCALE_MIN            = 0.2;
+const SCALE_MAX            = 5.0;
+
+// Throw
+const THROW_VELOCITY_MULT  = 1.5;
 
 // ─────────────────────────────────────────────
 //  STATE
 // ─────────────────────────────────────────────
 const state = {
-    handDetected:   false,
-    handType:       null,
-    gesture:        'None',       // 'None'|'Point'|'Open'|'Pinch'
-    prevGesture:    'None',
-    isGrabbing:     false,
-    grabbedObject:  null,
     selectedObject: null,
-    objects:        [],
-    handPos:        new THREE.Vector3(),
-    palmNDC:        new THREE.Vector2(),
-    pinchDist:      0,
-    handLostAt:     null,
-    gestureHold:    0,
-    pointerTarget:  null,
-    markerMesh:     null,
-    indexTipWorld:  new THREE.Vector3(),
-    isMoving:       false,
-    moveBaseHand:   new THREE.Vector3(),
-    moveBaseObj:    new THREE.Vector3(),
-    pendingGesture: null,
-    smoothedLm:     null,
-    smoothAlpha:    0.35,
-    _started:       false,
+    objects: [],
+    pointerTarget: null,
+    markerMesh: null,
+    handLostAt: null,
+    _started: false,
+    cameraTracking: false,
+    settleTimer: 0,
+
+    // Per-hand state (indexed by 'Left' | 'Right')
+    hands: {
+        Left: {
+            detected: false,
+            gesture: 'None',
+            prevGesture: 'None',
+            gestureHold: 0,
+            pendingGesture: null,
+            handPos: new THREE.Vector3(),
+            palmNDC: new THREE.Vector2(),
+            pinchDist: 0,
+            indexTipWorld: new THREE.Vector3(),
+            smoothedLm: null,
+            smoothAlpha: 0.55,
+            // Spring state
+            isGrabbing: false,
+            grabbedObject: null,
+            springVel: new THREE.Vector3(),
+            moveBaseHand: new THREE.Vector3(),
+            moveBaseObj: new THREE.Vector3(),
+            // Rotation state (for open-palm rotation)
+            rotBaseQuat: new THREE.Quaternion(),
+            rotBasePalmNrm: new THREE.Vector3(),
+            // Scale state
+            scaleBaseDist: 0,
+            scaleBaseObjScale: 1,
+            // Throw
+            throwVelocity: new THREE.Vector3(),
+            velHistory: [],
+            releaseHold: 0,
+            lostFrameCount: 0,
+        },
+        Right: {
+            detected: false,
+            gesture: 'None',
+            prevGesture: 'None',
+            gestureHold: 0,
+            pendingGesture: null,
+            handPos: new THREE.Vector3(),
+            palmNDC: new THREE.Vector2(),
+            pinchDist: 0,
+            indexTipWorld: new THREE.Vector3(),
+            smoothedLm: null,
+            smoothAlpha: 0.55,
+            isGrabbing: false,
+            grabbedObject: null,
+            springVel: new THREE.Vector3(),
+            moveBaseHand: new THREE.Vector3(),
+            moveBaseObj: new THREE.Vector3(),
+            rotBaseQuat: new THREE.Quaternion(),
+            rotBasePalmNrm: new THREE.Vector3(),
+            scaleBaseDist: 0,
+            scaleBaseObjScale: 1,
+            throwVelocity: new THREE.Vector3(),
+            velHistory: [],
+            releaseHold: 0,
+            lostFrameCount: 0,
+        },
+    },
 };
+
+// ─────────────────────────────────────────────
+//  SPRING PHYSICS
+// ─────────────────────────────────────────────
+function springUpdate(velocity, current, target, dt) {
+    const force = new THREE.Vector3()
+        .copy(target)
+        .sub(current)
+        .multiplyScalar(SPRING_STIFFNESS)
+        .sub(velocity.clone().multiplyScalar(SPRING_DAMPING));
+    velocity.add(force.multiplyScalar(dt));
+    return current.clone().add(velocity.clone().multiplyScalar(dt));
+}
+
+// ─────────────────────────────────────────────
+//  HELPERS
+// ─────────────────────────────────────────────
+function getHand(label) {
+    return state.hands[label] || null;
+}
+
+function otherHand(label) {
+    return label === 'Left' ? state.hands.Right : state.hands.Left;
+}
 
 // ─────────────────────────────────────────────
 //  THREE.JS SETUP
@@ -142,7 +228,8 @@ const jointMats = Array.from({length: NUM_JOINTS}, (_, i) => {
     });
 });
 
-const jointMeshes = jointMats.map(mat => {
+// ── Left hand (purple/pink) ──
+const jointMeshesLeft = jointMats.map(mat => {
     const m = new THREE.Mesh(jointGeo, mat);
     m.visible = false;
     m.castShadow = false;
@@ -150,81 +237,109 @@ const jointMeshes = jointMats.map(mat => {
     return m;
 });
 
-// Bone segments (cylinders between joints)
-const boneMat = new THREE.MeshStandardMaterial({
+const boneMatLeft = new THREE.MeshStandardMaterial({
     color: 0x7c6dfa, emissive: 0x5a4fcc, emissiveIntensity: 0.3,
     roughness: 0.4, metalness: 0.1, transparent: true, opacity: 0.85,
 });
-const boneMeshes = HAND_CONNECTIONS.map(() => {
+const boneMeshesLeft = HAND_CONNECTIONS.map(() => {
     const boneGeo = new THREE.CylinderGeometry(0.022, 0.022, 1, 6);
-    const m = new THREE.Mesh(boneGeo, boneMat.clone());
+    const m = new THREE.Mesh(boneGeo, boneMatLeft.clone());
     m.visible = false;
     m.castShadow = false;
     scene.add(m);
     return m;
 });
 
-// Palm glow point light that follows the hand
-const palmLight = new THREE.PointLight(0x7c6dfa, 0, 4);
-scene.add(palmLight);
+const palmLightLeft = new THREE.PointLight(0x7c6dfa, 0, 4);
+scene.add(palmLightLeft);
 
-function updateHandSkeleton(landmarks) {
+// ── Right hand (green/blue) ──
+const jointMatsRight = Array.from({length: NUM_JOINTS}, (_, i) => {
+    const isTip = [4,8,12,16,20].includes(i);
+    return new THREE.MeshStandardMaterial({
+        color:    isTip ? 0x60a5fa : 0x34d399,
+        emissive: isTip ? 0x60a5fa : 0x34d399,
+        emissiveIntensity: isTip ? 0.8 : 0.4,
+        roughness: 0.3, metalness: 0.1,
+    });
+});
+
+const jointMeshesRight = jointMatsRight.map(mat => {
+    const m = new THREE.Mesh(jointGeo, mat);
+    m.visible = false;
+    m.castShadow = false;
+    scene.add(m);
+    return m;
+});
+
+const boneMatRight = new THREE.MeshStandardMaterial({
+    color: 0x34d399, emissive: 0x2aab7a, emissiveIntensity: 0.3,
+    roughness: 0.4, metalness: 0.1, transparent: true, opacity: 0.85,
+});
+const boneMeshesRight = HAND_CONNECTIONS.map(() => {
+    const boneGeo = new THREE.CylinderGeometry(0.022, 0.022, 1, 6);
+    const m = new THREE.Mesh(boneGeo, boneMatRight.clone());
+    m.visible = false;
+    m.castShadow = false;
+    scene.add(m);
+    return m;
+});
+
+const palmLightRight = new THREE.PointLight(0x34d399, 0, 4);
+scene.add(palmLightRight);
+
+function updateHandSkeleton(landmarks, handLabel, handState) {
+    const isLeft = handLabel !== 'Right';
+    const jointMeshes = isLeft ? jointMeshesLeft : jointMeshesRight;
+    const boneMeshes = isLeft ? boneMeshesLeft : boneMeshesRight;
+    const pLight = isLeft ? palmLightLeft : palmLightRight;
+
     if (!landmarks) {
         jointMeshes.forEach(m => m.visible = false);
         boneMeshes.forEach(m => m.visible = false);
-        palmLight.intensity = 0;
+        pLight.intensity = 0;
         return;
     }
 
     const wrist = landmarks[0];
-    const HAND_SIZE = 4.0; // The physical size of the 3D hand
+    const HAND_SIZE = 4.0;
+    const handQuat = getHandOrientation(handState.handPos);
 
-    // Calculate each joint's position based on the camera's rotation
     const worldPts = landmarks.map(lm => {
-        // Delta from wrist
         const dx = -(lm.x - wrist.x) * HAND_SIZE;
         const dy = -(lm.y - wrist.y) * HAND_SIZE;
         const dz = (lm.z - wrist.z) * HAND_SIZE;
-
         const offset = new THREE.Vector3(dx, dy, dz);
-
-        // Rotate the hand so the fingers always face "forward" away from the camera
-        offset.applyQuaternion(camera.quaternion);
-
-        // Add the offset to the global hand position
-        return state.handPos.clone().add(offset);
+        offset.applyQuaternion(handQuat);
+        return handState.handPos.clone().add(offset);
     });
 
-    // Store the 3D index tip position so we can shoot a laser pointer from it!
-    state.indexTipWorld.copy(worldPts[8]);
+    handState.indexTipWorld.copy(worldPts[8]);
 
-    // Update joints
     jointMeshes.forEach((mesh, i) => {
         mesh.position.copy(worldPts[i]);
         mesh.visible = true;
     });
 
-    // Update bones
     HAND_CONNECTIONS.forEach(([a, b], i) => {
         const pA = worldPts[a];
         const pB = worldPts[b];
-        const mid = pA.clone().add(pB).multiplyScalar(0.5);
+        if (!pA || !pB) return;
         const len = pA.distanceTo(pB);
+        if (len < 0.001) { boneMeshes[i].visible = false; return; } // skip degenerate
+        const mid = pA.clone().add(pB).multiplyScalar(0.5);
         const dir = pB.clone().sub(pA).normalize();
-
         const bone = boneMeshes[i];
         bone.position.copy(mid);
         bone.scale.set(1, len, 1);
-
         const up = new THREE.Vector3(0, 1, 0);
         const quat = new THREE.Quaternion().setFromUnitVectors(up, dir);
         bone.quaternion.copy(quat);
         bone.visible = true;
     });
 
-    // Palm light follows wrist
-    palmLight.position.copy(worldPts[0]);
-    palmLight.intensity = 1.2;
+    pLight.position.copy(worldPts[0]);
+    pLight.intensity = 1.2;
 }
 
 // ─────────────────────────────────────────────
@@ -327,6 +442,13 @@ function setObjVisualState(obj, s) {
 function selectObject(obj) {
     if (state.selectedObject && state.selectedObject !== obj) {
         setObjVisualState(state.selectedObject, 'idle');
+        // Release any active grabs on previous object
+        for (const label of ['Left', 'Right']) {
+            const h = state.hands[label];
+            if (h.grabbedObject === state.selectedObject) {
+                forceReleaseGrab(h);
+            }
+        }
     }
     state.selectedObject = obj;
     if (obj) setObjVisualState(obj, 'selected');
@@ -341,7 +463,15 @@ function removeObject(obj) {
     world.removeBody(obj.body);
     state.objects = state.objects.filter(o => o !== obj);
     if (state.selectedObject === obj) state.selectedObject = null;
-    if (state.grabbedObject  === obj) { state.grabbedObject = null; state.isGrabbing = false; }
+    // Release from any hand
+    for (const label of ['Left', 'Right']) {
+        const h = state.hands[label];
+        if (h.grabbedObject === obj) {
+            h.grabbedObject = null;
+            h.isGrabbing = false;
+            h.velHistory = [];
+        }
+    }
     updateHUD();
     notify('object removed');
 }
@@ -388,54 +518,68 @@ function spawnBurst(worldPos, hexColor) {
 function dist3(a, b) {
     return Math.sqrt((a.x-b.x)**2 + (a.y-b.y)**2 + (a.z-b.z)**2);
 }
+// 2D distance only (ignores noisy z-coordinates from MediaPipe)
+function dist2(a, b) {
+    return Math.sqrt((a.x-b.x)**2 + (a.y-b.y)**2);
+}
 
-function detectGestures(lm) {
+function detectGestures(lm, handState) {
     const wrist = lm[0];
     const pairs = [[8,5],[12,9],[16,13],[20,17]];
 
-    // Pinch: thumb tip [4] close to index tip [8]
-    const pinchD = dist3(lm[4], lm[8]);
-    state.pinchDist = pinchD;
-    const enterPinch = (state.gesture === 'Pinch') ? PINCH_EXIT : PINCH_ENTER;
+    // Pinch: thumb tip [4] close to index tip [8] — use 2D for stability
+    const pinchD = dist2(lm[4], lm[8]);
+    handState.pinchDist = pinchD;
+    const enterPinch = (handState.gesture === 'Pinch') ? PINCH_EXIT : PINCH_ENTER;
     const nowPinch = pinchD < enterPinch;
 
-    // Point: index extended, other fingers curled
-    const indexExtended = dist3(lm[8], wrist) > dist3(lm[5], wrist) * 1.5;
-    const othersCurled = pairs.slice(1).every(([tip, mcp]) =>
-        dist3(lm[tip], wrist) < dist3(lm[mcp], wrist) * 1.5
-    );
+    // Point: index extended (USE 3D — pointing toward camera is Z-axis movement),
+    // other 3 fingers clearly curled (use 2D).
+    // 3D captures forward extension toward camera; 2D alone misses it.
+    const indexExtended = dist3(lm[8], wrist) > dist3(lm[5], wrist) * 1.1;
+    const middleCurled  = dist2(lm[12], wrist) < dist2(lm[9], wrist) * 1.0;
+    const ringCurled    = dist2(lm[16], wrist) < dist2(lm[13], wrist) * 1.0;
+    const pinkyCurled   = dist2(lm[20], wrist) < dist2(lm[17], wrist) * 1.0;
+    const othersCurled  = middleCurled && ringCurled && pinkyCurled;
     const nowPoint = indexExtended && othersCurled;
 
-    // Open: all fingertips extended past their MCPs
+    // Open: all 4 fingertips extended past their MCPs — use 2D
     const allExtended = pairs.every(([tip, mcp]) =>
-        dist3(lm[tip], wrist) > dist3(lm[mcp], wrist) * 1.35
+        dist2(lm[tip], wrist) > dist2(lm[mcp], wrist) * 1.05
     );
-    const thumbExtended = dist3(lm[4], lm[2]) > dist3(lm[4], lm[5]) * 1.2;
-    const nowOpen = allExtended && thumbExtended;
+    // Thumb: tip further from wrist than thumb IP joint (landmark 3)
+    const thumbExtended = dist2(lm[4], wrist) > dist2(lm[3], wrist) * 1.05;
+    const nowOpen = allExtended && thumbExtended && !nowPinch;
 
-    // Priority: Point wins over Open, Pinch wins only when not pointing
+    // Fist: ALL fingertips closer to wrist than their MCPs (curled) — use 2D
+    const nowFist = pairs.every(([tip, mcp]) =>
+        dist2(lm[tip], wrist) < dist2(lm[mcp], wrist) * 1.0
+    );
+
+    // Priority: Fist > Pinch > Point > Open
     let raw;
-    if (nowPinch && !nowPoint)      raw = 'Pinch';
-    else if (nowPoint)              raw = 'Point';
-    else if (nowOpen)               raw = 'Open';
+    if (nowFist)                        raw = 'Fist';
+    else if (nowPinch && !nowPoint)     raw = 'Pinch';
+    else if (nowPoint)                  raw = 'Point';
+    else if (nowOpen)                   raw = 'Open';
 
     // Hold counter: require GESTURE_HOLD consecutive frames before committing
     if (!raw) {
-        state.gesture = 'None';
-        state.gestureHold = 0;
-        state.pendingGesture = null;
-    } else if (raw === state.pendingGesture) {
-        state.gestureHold++;
-        if (state.gestureHold >= GESTURE_HOLD) {
-            state.gesture = raw;
-            state.pendingGesture = null;
+        handState.gesture = 'None';
+        handState.gestureHold = 0;
+        handState.pendingGesture = null;
+    } else if (raw === handState.pendingGesture) {
+        handState.gestureHold++;
+        if (handState.gestureHold >= GESTURE_HOLD) {
+            handState.gesture = raw;
+            handState.pendingGesture = null;
         }
     } else {
-        state.pendingGesture = raw;
-        state.gestureHold = 1;
+        handState.pendingGesture = raw;
+        handState.gestureHold = 1;
     }
 
-    return state.gesture;
+    return handState.gesture;
 }
 
 function getPalmNDC(lm) {
@@ -447,11 +591,144 @@ function getPalmNDC(lm) {
 }
 
 // ─────────────────────────────────────────────
+//  HAND HELPERS
+// ─────────────────────────────────────────────
+function computePalmNormal(lm) {
+    if (!lm || lm.length < 18) return new THREE.Vector3(0, 0, -1);
+    const p0 = new THREE.Vector3(lm[0].x, lm[0].y, lm[0].z);
+    const p1 = new THREE.Vector3(lm[5].x, lm[5].y, lm[5].z);
+    const p2 = new THREE.Vector3(lm[17].x, lm[17].y, lm[17].z);
+    const a = new THREE.Vector3().copy(p1).sub(p0);
+    const b = new THREE.Vector3().copy(p2).sub(p0);
+    const cross = new THREE.Vector3().crossVectors(a, b);
+    if (cross.lengthSq() < 0.0001) return new THREE.Vector3(0, 0, -1);
+    const nrm = cross.normalize();
+    if (nrm.z > 0) nrm.negate();
+    return nrm;
+}
+
+function getHandOrientation(handPos) {
+    // Compute a quaternion so the hand's palm faces the sandbox (downward)
+    // and fingers point toward the scene center.
+    // MediaPipe axes: +Y = finger dir, +Z = palm dir, +X = thumb side
+    // We map: MP+X → right, MP+Y → forward (toward center), MP+Z → down
+    const toCenter = new THREE.Vector3().subVectors(
+        new THREE.Vector3(0, 2, 0), handPos
+    );
+    if (toCenter.lengthSq() < 0.001) toCenter.set(0, 0, -1);
+    toCenter.normalize();
+    const forward = new THREE.Vector3(toCenter.x, 0, toCenter.z);
+    if (forward.lengthSq() < 0.01) forward.set(0, 0, -1);
+    forward.normalize();
+    const up = new THREE.Vector3(0, 1, 0);
+    const right = new THREE.Vector3().crossVectors(forward, up);
+    if (right.lengthSq() < 0.01) right.set(1, 0, 0);
+    right.normalize();
+    const m = new THREE.Matrix4().makeBasis(right, forward, up.clone().negate());
+    return new THREE.Quaternion().setFromRotationMatrix(m);
+}
+
+function computeWorldPoints(lm, handPos) {
+    const wrist = lm[0];
+    const HAND_SIZE = 4.0;
+    const handQuat = getHandOrientation(handPos);
+    return lm.map(lmPt => {
+        const dx = -(lmPt.x - wrist.x) * HAND_SIZE;
+        const dy = -(lmPt.y - wrist.y) * HAND_SIZE;
+        const dz = (lmPt.z - wrist.z) * HAND_SIZE;
+        const offset = new THREE.Vector3(dx, dy, dz);
+        offset.applyQuaternion(handQuat);
+        return handPos.clone().add(offset);
+    });
+}
+
+// ─────────────────────────────────────────────
 //  MEDIAPIPE RESULTS HANDLER
 // ─────────────────────────────────────────────
 const videoEl    = document.getElementById('video-input');
 const canvasEl   = document.getElementById('webcam-canvas');
 const canvasCtx  = canvasEl.getContext('2d');
+
+function startGrab(handState, label) {
+    if (!state.selectedObject) return;
+    handState.isGrabbing = true;
+    handState.grabbedObject = state.selectedObject;
+    handState.moveBaseHand.copy(handState.handPos);
+    handState.moveBaseObj.copy(state.selectedObject.mesh.position);
+    handState.springVel.setZero();
+    handState.velHistory = [];
+
+    // Store rotation base for open-palm mode
+    if (handState.smoothedLm) {
+        const palmNrm = computePalmNormal(handState.smoothedLm);
+        handState.rotBasePalmNrm.copy(palmNrm);
+        handState.rotBaseQuat.copy(state.selectedObject.mesh.quaternion);
+    }
+
+    // Store scale base for dual-pinch mode
+    const other = otherHand(label);
+    handState.scaleBaseDist = other.detected ? handState.handPos.distanceTo(other.handPos) : 1;
+    handState.scaleBaseObjScale = state.selectedObject.mesh.scale.x;
+
+    // Disable physics
+    state.selectedObject.body.type = CANNON.Body.KINEMATIC;
+    state.selectedObject.body.mass = 0;
+    state.selectedObject.body.updateMassProperties();
+    state.selectedObject.body.velocity.setZero();
+    state.selectedObject.body.angularVelocity.setZero();
+
+    setObjVisualState(state.selectedObject, 'dragging');
+    controls.enabled = false;
+}
+
+function releaseGrab(handState, label, velocity) {
+    if (!handState.grabbedObject) return;
+    const obj = handState.grabbedObject;
+    obj.body.type = CANNON.Body.DYNAMIC;
+    obj.body.mass = 1;
+    obj.body.updateMassProperties();
+    obj.body.wakeUp();
+
+    if (velocity && velocity.lengthSq() > 0.5) {
+        obj.body.velocity.set(velocity.x, velocity.y, velocity.z);
+        obj.body.angularVelocity.set(
+            (Math.random() - 0.5) * 2,
+            (Math.random() - 0.5) * 2,
+            (Math.random() - 0.5) * 2
+        );
+        notify('thrown!');
+    }
+
+    setObjVisualState(obj, 'selected');
+    handState.isGrabbing = false;
+    handState.grabbedObject = null;
+    controls.enabled = true;
+}
+
+function forceReleaseGrab(handState) {
+    if (!handState.isGrabbing) return;
+    const obj = handState.grabbedObject;
+    if (obj) {
+        obj.body.type = CANNON.Body.DYNAMIC;
+        obj.body.mass = 1;
+        obj.body.updateMassProperties();
+        obj.body.wakeUp();
+        obj.body.velocity.setZero();
+        setObjVisualState(obj, 'selected');
+    }
+    handState.isGrabbing = false;
+    handState.grabbedObject = null;
+    controls.enabled = true;
+}
+
+function computeThrowVelocity(handState) {
+    if (handState.velHistory.length < 2) return null;
+    const last = handState.velHistory[handState.velHistory.length - 1];
+    const first = handState.velHistory[0];
+    const dt = (handState.velHistory.length - 1) * (1/60);
+    const vel = new THREE.Vector3().copy(last).sub(first).multiplyScalar(THROW_VELOCITY_MULT / dt);
+    return vel;
+}
 
 function onResults(results) {
     canvasCtx.save();
@@ -459,76 +736,112 @@ function onResults(results) {
     canvasCtx.drawImage(results.image, 0, 0, canvasEl.width, canvasEl.height);
 
     try {
-        const hasHand = results.multiHandLandmarks?.length > 0;
+        const hands = results.multiHandLandmarks || [];
+        const handednessList = results.multiHandedness || [];
+        const numHands = Math.min(hands.length, handednessList.length || hands.length);
+        // If one array is longer, cap to shortest to avoid index mismatch.
 
-        if (hasHand) {
-            state.handLostAt  = null;
-            state.handDetected = true;
+        // Reset all hand detections — they'll be set to true below if present
+        for (const label of ['Left', 'Right']) {
+            state.hands[label].detected = false;
+        }
+        let anyHandDetected = false;
 
-            const raw         = results.multiHandLandmarks[0];
-            const handedness = results.multiHandedness[0].label;
-            state.handType   = handedness;
+        // Track which labels we've already assigned — MediaPipe sometimes
+        // returns duplicate labels (e.g. "Left" & "Left") which would overwrite
+        // the same hand slot and leave the other hand undetected.
+        const usedLabels = new Set();
 
-            if (!state.smoothedLm || state.smoothedLm.length !== raw.length) {
-                state.smoothedLm = raw.map(p => ({x: p.x, y: p.y, z: isFinite(p.z) ? p.z : 0}));
+        // Process each detected hand
+        for (let hi = 0; hi < numHands; hi++) {
+            const raw = hands[hi];
+            const info = handednessList[hi];
+            const label = info ? info.label : (hi === 0 ? 'Left' : 'Right');
+
+            // If label is missing or already used, assign the opposite
+            // of whichever label is already taken.
+            const finalLabel = (!label || usedLabels.has(label))
+                ? (usedLabels.has('Left') ? 'Right' : 'Left')
+                : label;
+            usedLabels.add(finalLabel);
+
+            // Ghost-hand filter: MediaPipe can hallucinate a second hand
+            // (e.g. from face/body). Real hands have landmarks spread across
+            // a reasonable area — ghosts are tiny/collapsed or at frame edges.
+            const xs = raw.map(p => p.x);
+            const ys = raw.map(p => p.y);
+            const minX = Math.min(...xs), maxX = Math.max(...xs);
+            const minY = Math.min(...ys), maxY = Math.max(...ys);
+            const spanX = maxX - minX;
+            const spanY = maxY - minY;
+            // Very generous bound — only filters out truly collapsed detections
+            if (spanX < 0.02 || spanY < 0.02) continue;
+
+            const handState = getHand(finalLabel);
+            if (!handState) continue; // safety: should never happen
+            handState.detected = true;
+            anyHandDetected = true;
+            state.handLostAt = null;
+
+            // Smooth landmarks
+            if (!handState.smoothedLm || handState.smoothedLm.length !== raw.length) {
+                handState.smoothedLm = raw.map(p => ({x: p.x, y: p.y, z: isFinite(p.z) ? p.z : 0}));
             }
-            const a = state.smoothAlpha;
+            const a = handState.smoothAlpha;
             for (let i = 0; i < raw.length; i++) {
                 if (!isFinite(raw[i].x) || !isFinite(raw[i].y) || !isFinite(raw[i].z)) continue;
-                state.smoothedLm[i].x += (raw[i].x - state.smoothedLm[i].x) * a;
-                state.smoothedLm[i].y += (raw[i].y - state.smoothedLm[i].y) * a;
-                state.smoothedLm[i].z += (raw[i].z - state.smoothedLm[i].z) * a;
+                handState.smoothedLm[i].x += (raw[i].x - handState.smoothedLm[i].x) * a;
+                handState.smoothedLm[i].y += (raw[i].y - handState.smoothedLm[i].y) * a;
+                handState.smoothedLm[i].z += (raw[i].z - handState.smoothedLm[i].z) * a;
             }
-            const lm = state.smoothedLm;
+            const lm = handState.smoothedLm;
 
             // Draw 2D skeleton on PiP canvas
-            drawConnectors(canvasCtx, lm, HAND_CONNECTIONS, { color: '#7c6dfa', lineWidth: 1.5 });
-            drawLandmarks(canvasCtx, lm, { color: '#f472b6', lineWidth: 1, radius: 2.5 });
+            const drawColor = label === 'Right' ? '#34d399' : '#7c6dfa';
+            drawConnectors(canvasCtx, lm, HAND_CONNECTIONS, { color: drawColor, lineWidth: 1.5 });
+            drawLandmarks(canvasCtx, lm, { color: label === 'Right' ? '#60a5fa' : '#f472b6', lineWidth: 1, radius: 2.5 });
 
-            // Gesture
-            const gesture   = detectGestures(lm);
-            const prevGest  = state.gesture;
-            state.gesture   = gesture;
-            state.prevGesture = prevGest;
+            // Save previous gesture BEFORE detectGestures updates it
+            handState.prevGesture = handState.gesture;
+            // Detect gesture for this hand
+            const gesture = detectGestures(lm, handState);
+            // detectGestures already writes to handState.gesture internally
+            // handState.gesture is already set — no need to assign again
 
-            // Update UI chips
-            updateGestureUI(gesture, handedness);
-
-            // ── GOD-VIEW WORLD MAPPING ──
-            const SPREAD_X = 16;      // How wide you can reach left/right
-            const SPREAD_Y = 10;      // How high you can reach up/down
-            const BASE_DEPTH = -8;    // How far in front of you the hand hovers
-
-            // Push forward into the scene based on hand distance (z)
+            // ── WORLD MAPPING ──
+            // The PiP canvas is CSS-mirrored (scaleX(-1)), which means MediaPipe
+            // sees a mirrored image. In a mirror, the physical left hand looks
+            // like a right hand — so MediaPipe's handedness label is inverted.
+            // We account for this by inverting the label→side mapping.
+            // Ensure camera matrix is fresh (could have moved via OrbitControls).
+            camera.updateMatrixWorld(true);
+            const SPREAD_X = 16;
+            const SPREAD_Y = 10;
+            const BASE_DEPTH = -8;
             const reachZ = BASE_DEPTH + (lm[0].z * 20);
-
-            // Vector representing hand coordinates strictly in front of the camera
+            // Invert: MediaPipe "Left" → physical right hand → right side (+1)
+            const side = label === 'Left' ? 1 : -1;
             const localWrist = new THREE.Vector3(
-                -(lm[0].x - 0.5) * SPREAD_X,
+                side * Math.abs(lm[0].x - 0.5) * SPREAD_X,
                 -(lm[0].y - 0.5) * SPREAD_Y,
                 reachZ
             );
-
-            // Apply camera rotation matrix so the hand comes with you around the table
             const targetWorldWrist = localWrist.applyMatrix4(camera.matrixWorld);
-
-            // Safety: Prevent hand from clipping straight down through the floor
             targetWorldWrist.y = Math.max(0.5, targetWorldWrist.y);
+            handState.handPos.lerp(targetWorldWrist, LERP_HAND);
 
-            // Smoothly glide the hand to the new world position
-            state.handPos.lerp(targetWorldWrist, LERP_HAND);
+            // Update 3D skeleton
+            updateHandSkeleton(lm, label, handState);
 
-            // Update 3D skeleton based on this physical position
-            updateHandSkeleton(lm);
+            // Compute world points for pointing
+            const worldPts = computeWorldPoints(lm, handState.handPos);
+            handState.indexTipWorld.copy(worldPts[8]);
 
-            // ── Point: Auto-Select (No Open Hand Required) ──
-            if (gesture === 'Point' && !state.isMoving) {
+            // ── POINT: Select ──
+            if (gesture === 'Point' && !handState.isGrabbing) {
                 const rc = new THREE.Raycaster();
-
-                // Aim laser straight through your physical 3D finger
-                const aimDir = state.indexTipWorld.clone().sub(camera.position).normalize();
+                const aimDir = handState.indexTipWorld.clone().sub(camera.position).normalize();
                 rc.set(camera.position, aimDir);
-
                 const hits = rc.intersectObjects(state.objects.map(o => o.mesh));
                 if (hits.length > 0) {
                     const hitObj = state.objects.find(o => o.mesh === hits[0].object);
@@ -539,106 +852,187 @@ function onResults(results) {
                     if (normal.lengthSq() > 0.001) {
                         state.markerMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1), normal.normalize());
                     }
-
-                    // INSTANT SELECT: If we point at it, it becomes the selected object immediately
                     if (state.selectedObject !== hitObj) {
                         selectObject(hitObj);
                     }
-
                 } else {
+                    // Only clear if no other hand is pointing
+                    const other = otherHand(label);
+                    if (!other.detected || other.gesture !== 'Point') {
+                        state.pointerTarget = null;
+                        state.markerMesh.visible = false;
+                    }
+                }
+            } else if (!handState.isGrabbing && handState.prevGesture === 'Point') {
+                const other = otherHand(label);
+                if (!other.detected || other.gesture !== 'Point') {
                     state.pointerTarget = null;
                     state.markerMesh.visible = false;
                 }
-            } else if (!state.isMoving && prevGest !== 'Point') {
-                state.pointerTarget = null;
-                state.markerMesh.visible = false;
             }
 
-            // (Removed the old "Point -> Open" lock selection code here entirely)
-
-            // ── Pinch: Free 3D Dragging ──
-            if (gesture === 'Pinch' && state.selectedObject && !state.isMoving) {
-                // When pinch begins, remember where the hand and object are
-                state.moveBaseHand.copy(state.handPos);
-                state.moveBaseObj.copy(state.selectedObject.mesh.position);
-                state.isMoving = true;
-                state.grabbedObject = state.selectedObject;
-                state.isGrabbing = true;
-
-                // Disable physics so we can freely move it
-                state.grabbedObject.body.type = CANNON.Body.KINEMATIC;
-                state.grabbedObject.body.mass = 0;
-                state.grabbedObject.body.updateMassProperties();
-                state.grabbedObject.body.velocity.setZero();
-                state.grabbedObject.body.angularVelocity.setZero();
-
-                setObjVisualState(state.selectedObject, 'dragging');
-                controls.enabled = false;
+            // ── PINCH: Grab ──
+            if (gesture === 'Pinch' && state.selectedObject && !handState.isGrabbing) {
+                startGrab(handState, label);
             }
 
-            if (state.isMoving && gesture === 'Pinch') {
-                // As the hand moves, apply that exact 3D movement to the object
-                const delta = state.handPos.clone().sub(state.moveBaseHand);
-                const target = state.moveBaseObj.clone().add(delta);
-                state.grabbedObject.body.position.set(target.x, target.y, target.z);
-                state.grabbedObject.body.velocity.setZero();
-            }
-
-            if ((gesture !== 'Pinch') && state.isMoving) {
-                // Drop the object and turn physics back on
-                state.grabbedObject.body.type = CANNON.Body.DYNAMIC;
-                state.grabbedObject.body.mass = 1;
-                state.grabbedObject.body.updateMassProperties();
-                state.grabbedObject.body.wakeUp();
-                state.grabbedObject.body.velocity.setZero();
-
-                setObjVisualState(state.grabbedObject, 'selected');
-                state.isMoving = false;
-                state.isGrabbing = false;
-                state.grabbedObject = null;
-                controls.enabled = true;
-            }
-
-        } else {
-            // Debounced hand-lost
-            if (!state.handLostAt) state.handLostAt = Date.now();
-            if (Date.now() - state.handLostAt > 500) {
-                if (state.isMoving) {
-                    const obj = state.grabbedObject;
-                    if (obj) {
-                        obj.body.type = CANNON.Body.DYNAMIC;
-                        obj.body.mass = 1;
-                        obj.body.updateMassProperties();
-                        obj.body.wakeUp();
-                        obj.body.velocity.setZero();
-                        setObjVisualState(obj, 'selected');
-                    }
-                    state.isMoving = false;
-                    state.isGrabbing = false;
-                    state.grabbedObject = null;
-                    controls.enabled = true;
+            // ── FIST: Delete / Clear All ──
+            if (gesture === 'Fist' && !handState.isGrabbing) {
+                if (state.selectedObject) {
+                    removeObject(state.selectedObject);
+                    notify('deleted');
+                } else if (state.objects.length > 0) {
+                    [...state.objects].forEach(o => removeObject(o));
+                    notify('cleared all');
                 }
-                state.handDetected = false;
-                state.gesture = 'None';
-                state.gestureHold = 0;
-                state.pointerTarget = null;
-                state.markerMesh.visible = false;
-                state.smoothedLm = null;
-                updateHandSkeleton(null);
-                updateGestureUI(null, null);
+            }
+
+            // Track velocity history for throw
+            if (handState.isGrabbing) {
+                handState.velHistory.push(handState.handPos.clone());
+                if (handState.velHistory.length > 10) handState.velHistory.shift();
             }
         }
+
+        // ── MULTI-HAND MANIPULATION MODES ──
+        const leftHand = state.hands.Left;
+        const rightHand = state.hands.Right;
+
+        // Determine which hands are grabbing
+        const bothGrabbing = leftHand.isGrabbing && rightHand.isGrabbing;
+        const grabHand = leftHand.isGrabbing ? leftHand : (rightHand.isGrabbing ? rightHand : null);
+        const other = grabHand ? otherHand(grabHand === leftHand ? 'Left' : 'Right') : null;
+
+        if (grabHand && state.selectedObject) {
+            const obj = state.selectedObject;
+            const dt = 1 / 60;
+
+            let targetPos;
+            if (bothGrabbing) {
+                // DUAL-GRAB: follow the midpoint of both hands
+                const midHand = new THREE.Vector3().add(leftHand.handPos).add(rightHand.handPos).multiplyScalar(0.5);
+                const midBase = new THREE.Vector3().add(leftHand.moveBaseHand).add(rightHand.moveBaseHand).multiplyScalar(0.5);
+                const midObj  = new THREE.Vector3().add(leftHand.moveBaseObj).add(rightHand.moveBaseObj).multiplyScalar(0.5);
+                targetPos = midObj.clone().add(midHand.clone().sub(midBase).multiplyScalar(MOVE_GAIN));
+            } else {
+                // SINGLE-GRAB: follow the grabbing hand
+                targetPos = grabHand.moveBaseObj.clone().add(
+                    grabHand.handPos.clone().sub(grabHand.moveBaseHand).multiplyScalar(MOVE_GAIN)
+                );
+            }
+
+            const springPos = springUpdate(grabHand.springVel, obj.mesh.position, targetPos, dt);
+
+            // Apply to physics body
+            obj.body.position.set(springPos.x, springPos.y, springPos.z);
+            obj.body.velocity.setZero();
+
+            // --- Mode detection ---
+            const otherGesture = other ? other.gesture : 'None';
+
+            if (bothGrabbing) {
+                // ── TRANSLATE + SCALE mode (both pinching) ──
+                const d = leftHand.handPos.distanceTo(rightHand.handPos);
+                // Use the average of both hands' base scales & distances
+                const avgBaseDist = (leftHand.scaleBaseDist + rightHand.scaleBaseDist) / 2;
+                const avgBaseScale = (leftHand.scaleBaseObjScale + rightHand.scaleBaseObjScale) / 2;
+                const scaleFactor = avgBaseScale * (d / Math.max(0.01, avgBaseDist));
+                const clamped = Math.max(SCALE_MIN, Math.min(SCALE_MAX, scaleFactor));
+                obj.mesh.scale.setScalar(clamped);
+            } else if (other && other.detected && otherGesture === 'Open' && !other.isGrabbing) {
+                // ── TRANSLATE + ROTATE mode (one pinches, other opens palm) ──
+                const palmNrm = computePalmNormal(other.smoothedLm);
+                const currentPalmNrm = new THREE.Vector3(palmNrm.x, palmNrm.y, palmNrm.z);
+                // Initialize base if first frame in Open gesture
+                if (other.rotBasePalmNrm.lengthSq() < 0.001 || other.prevGesture !== 'Open') {
+                    other.rotBasePalmNrm.copy(currentPalmNrm);
+                    other.rotBaseQuat.copy(obj.mesh.quaternion);
+                }
+                const q = new THREE.Quaternion().setFromUnitVectors(other.rotBasePalmNrm, currentPalmNrm);
+                const rotQuat = new THREE.Quaternion().copy(other.rotBaseQuat).premultiply(q);
+                obj.mesh.quaternion.slerp(rotQuat, 0.15);
+                obj.body.quaternion.copy(obj.mesh.quaternion);
+            } else if (other && other.detected && !other.isGrabbing) {
+                // Reset rotation base when not in Open gesture
+                other.rotBasePalmNrm.set(0, 0, 0);
+            }
+            // else: TRANSLATE ONLY
+
+            // Sync mesh
+            obj.mesh.position.copy(obj.body.position);
+        }
+
+        // --- Throw detection (pinch released) ---
+        for (const label of ['Left', 'Right']) {
+            const h = state.hands[label];
+            if (h.isGrabbing) {
+                if (h.gesture !== 'Pinch') {
+                    h.releaseHold = (h.releaseHold || 0) + 1;
+                    // Require gesture != 'Pinch' for 3+ consecutive frames to release
+                    if (h.releaseHold >= 3) {
+                        const vel = computeThrowVelocity(h);
+                        releaseGrab(h, label, vel);
+                    }
+                } else {
+                    h.releaseHold = 0;
+                }
+            } else {
+                h.releaseHold = 0;
+            }
+        }
+
+        // --- Per-hand skeleton cleanup (debounced — 8-frame persistence) ---
+        // Higher persistence prevents skeleton flicker during brief MediaPipe
+        // tracking dropouts (common when fingers close for a pinch gesture).
+        for (const label of ['Left', 'Right']) {
+            const h = state.hands[label];
+            if (!h.detected) {
+                h.lostFrameCount = (h.lostFrameCount || 0) + 1;
+                if (h.lostFrameCount >= 8) {
+                    updateHandSkeleton(null, label, h);
+                }
+            } else {
+                h.lostFrameCount = 0;
+            }
+        }
+
+        // --- Both-hands lost cleanup (debounced) ---
+        if (!anyHandDetected) {
+            if (!state.handLostAt) state.handLostAt = Date.now();
+            if (Date.now() - state.handLostAt > 500) {
+                for (const label of ['Left', 'Right']) {
+                    const h = state.hands[label];
+                    if (h.isGrabbing) forceReleaseGrab(h);
+                }
+                state.pointerTarget = null;
+                state.markerMesh.visible = false;
+                updateGestureUI(null, null, null);
+            }
+        } else {
+            state.handLostAt = null;
+        }
+
+        // --- UI updates ---
+        if (leftHand.detected) updateGestureUI(leftHand.gesture, 'Left', leftHand);
+        else updateGestureUI(null, 'Left', leftHand);
+        if (rightHand.detected) updateGestureUI(rightHand.gesture, 'Right', rightHand);
+        else updateGestureUI(null, 'Right', rightHand);
+
+        // Show/hide right hand chip
+        const rightChip = document.getElementById('gesture-chip-r');
+        if (rightChip) rightChip.style.display = rightHand.detected ? 'inline-flex' : 'none';
+
     } catch (err) {
         console.error('onResults error', err);
-        state.isMoving = false;
-        state.isGrabbing = false;
-        state.grabbedObject = null;
+        for (const label of ['Left', 'Right']) {
+            const h = state.hands[label];
+            if (h.isGrabbing) forceReleaseGrab(h);
+            // Hide skeletons on error so they don't persist as ghosts
+            updateHandSkeleton(null, label, h);
+        }
         controls.enabled = true;
-        state.handDetected = false;
-        state.gesture = 'None';
         state.pointerTarget = null;
         state.markerMesh.visible = false;
-        state.smoothedLm = null;
     }
 
     canvasCtx.restore();
@@ -647,29 +1041,36 @@ function onResults(results) {
 // ─────────────────────────────────────────────
 //  UI HELPERS
 // ─────────────────────────────────────────────
-function updateGestureUI(gesture, handedness) {
-    const chip    = document.getElementById('gesture-chip');
-    const val     = document.getElementById('gesture-val');
+function updateGestureUI(gesture, handedness, handState) {
+    const isRight = handedness === 'Right';
+    const chip    = document.getElementById(isRight ? 'gesture-chip-r' : 'gesture-chip');
+    const val     = document.getElementById(isRight ? 'gesture-val-r' : 'gesture-val');
     const handEl  = document.getElementById('hand-chip');
     const handVal = document.getElementById('hand-val');
     const pip     = document.getElementById('pip-hand-status');
 
-    chip.className = 'status-chip';
-    if (!gesture) {
-        val.textContent = 'no hand';
-        handEl.style.display = 'none';
-        pip.className = '';
+    if (!gesture || !handState || !handState.detected) {
+        if (!isRight) {
+            val.textContent = 'no hand';
+            handEl.style.display = 'none';
+            pip.className = '';
+        }
+        chip.className = 'status-chip';
         return;
     }
 
+    chip.className = 'status-chip';
     val.textContent = gesture.toLowerCase();
     if (gesture === 'Point')   chip.classList.add('point');
     if (gesture === 'Pinch')   chip.classList.add('pinch');
-    if (gesture === 'Open')   chip.classList.add('open');
+    if (gesture === 'Open')    chip.classList.add('open');
+    if (gesture === 'Fist')    chip.classList.add('fist');
 
-    handVal.textContent = handedness + ' hand';
-    handEl.style.display = 'inline-flex';
-    pip.className = 'on';
+    if (!isRight) {
+        handVal.textContent = handedness + ' hand';
+        handEl.style.display = 'inline-flex';
+        pip.className = 'on';
+    }
 }
 
 function updateHUD() {
@@ -701,7 +1102,7 @@ const raycaster = new THREE.Raycaster();
 const mouse     = new THREE.Vector2();
 
 window.addEventListener('pointerdown', e => {
-    if (state.handDetected) return;
+    if (state.hands.Left.detected || state.hands.Right.detected) return;
     if (e.target.closest('#library, #gesture-guide, #webcam-pip')) return;
     mouse.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
     raycaster.setFromCamera(mouse, camera);
@@ -714,7 +1115,7 @@ window.addEventListener('pointerdown', e => {
 // ─────────────────────────────────────────────
 const handsModel = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
 handsModel.setOptions({
-    maxNumHands: 1,
+    maxNumHands: 2,
     modelComplexity: 1,
     minDetectionConfidence: 0.55,
     minTrackingConfidence: 0.5,
@@ -750,12 +1151,16 @@ function animate() {
     const dt = clock.getDelta();
     world.step(STEP, dt, 3);
 
+    // Check if any hand is grabbing
+    const isGrabbed = state.hands.Left.isGrabbing || state.hands.Right.isGrabbing;
+
     // Sync meshes to physics
     state.objects.forEach(obj => {
-        if (obj === state.grabbedObject) {
-            // Held — physics drives mesh position (already set above)
+        const heldByLeft = state.hands.Left.grabbedObject === obj;
+        const heldByRight = state.hands.Right.grabbedObject === obj;
+        if (heldByLeft || heldByRight) {
+            // Held — mesh position set by spring system in onResults
             obj.mesh.position.copy(obj.body.position);
-            // Keep mesh rotation stable while held
         } else {
             obj.mesh.position.copy(obj.body.position);
             obj.mesh.quaternion.copy(obj.body.quaternion);
@@ -767,6 +1172,44 @@ function animate() {
             obj.body.wakeUp();
         }
     });
+
+    // ── Camera tracking ──
+    if (state.selectedObject) {
+        const objPos = state.selectedObject.mesh.position;
+        if (isGrabbed) {
+            state.cameraTracking = true;
+            state.settleTimer = 0;
+        }
+        if (state.cameraTracking) {
+            controls.target.lerp(objPos, CAMERA_TRACK_SPEED);
+            if (!isGrabbed) {
+                const vel = state.selectedObject.body.velocity.lengthSq();
+                if (vel < SETTLE_VELOCITY_THR) {
+                    state.settleTimer++;
+                    if (state.settleTimer > SETTLE_FRAME_COUNT) {
+                        state.cameraTracking = false;
+                        state.settleTimer = 0;
+                    }
+                } else {
+                    state.settleTimer = 0;
+                }
+            }
+        }
+    }
+
+    // ── Throw indicator ──
+    const grabHand = state.hands.Left.isGrabbing ? state.hands.Left : (state.hands.Right.isGrabbing ? state.hands.Right : null);
+    const throwBar = document.getElementById('throw-indicator');
+    const throwFill = document.getElementById('throw-bar-fill');
+    if (grabHand && grabHand.velHistory.length > 1) {
+        const vel = computeThrowVelocity(grabHand);
+        const power = vel ? Math.min(1, vel.length() / 15) : 0;
+        throwFill.style.width = (power * 100) + '%';
+        throwBar.classList.add('visible');
+    } else {
+        throwBar.classList.remove('visible');
+        throwFill.style.width = '0%';
+    }
 
     // FPS counter (update every 30 frames)
     fpsFrames++;
