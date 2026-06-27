@@ -4,6 +4,19 @@ const path = require('path');
 
 const LOG_FILE = path.join(__dirname, 'debug.log');
 
+// ── LOG ROTATION: Clear old log file on server start ──
+// Each server session starts with a fresh log file.
+// Previous logs are overwritten so the file doesn't grow unbounded.
+try {
+    const sessionHeader = `=== HAND-I-WORK Debug Session ===\n` +
+                          `Started: ${new Date().toISOString()}\n` +
+                          `${'='.repeat(34)}\n`;
+    fs.writeFileSync(LOG_FILE, sessionHeader, 'utf8');
+    console.log(`[HAND-I-WORK LOG SERVER] Cleared old log, starting fresh session`);
+} catch (err) {
+    console.error(`[HAND-I-WORK LOG SERVER] Could not reset log file:`, err);
+}
+
 const server = http.createServer((req, res) => {
     // Enable CORS for localhost:3000 / all origins
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -40,5 +53,5 @@ const server = http.createServer((req, res) => {
 const PORT = 3001;
 server.listen(PORT, () => {
     console.log(`[HAND-I-WORK LOG SERVER] Running on http://localhost:${PORT}`);
-    console.log(`[HAND-I-WORK LOG SERVER] Appending logs to: ${LOG_FILE}`);
+    console.log(`[HAND-I-WORK LOG SERVER] Logging to: ${LOG_FILE}`);
 });

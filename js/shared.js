@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
 import * as CANNON from 'cannon-es';
 
 // ─────────────────────────────────────────────
@@ -43,6 +43,17 @@ export const state = {
     _started: false,
     cameraTracking: false,
     settleTimer: 0,
+    cameraState: {
+        mode: 'hud', // 'hud', 'cinematic_throw', 'returning'
+        dragStartPos: new THREE.Vector3(),
+        dragStartLookAt: new THREE.Vector3(),
+        dragHandStart: new THREE.Vector3(),
+        throwTarget: null,
+        returnTimer: 0,
+        lookAt: new THREE.Vector3(0, 0, 0),
+        // Swipe pan inertia: applied each frame in animate.js, decays with friction
+        panVelocity: new THREE.Vector3(0, 0, 0),
+    },
 
     // Per-hand state (indexed by 'Left' | 'Right')
     hands: {
@@ -73,6 +84,10 @@ export const state = {
             // Throw
             throwVelocity: new THREE.Vector3(),
             velHistory: [],
+            // Swipe tracking (raw MediaPipe landmark x, updated each frame)
+            rawLmX: 0.5,       // current frame's wrist x in [0,1]
+            prevRawLmX: 0.5,   // previous frame's wrist x
+            swipeArmed: false, // true when hand is in the outer zone with Open gesture
             releaseHold: 0,
             lostFrameCount: 0,
         },
@@ -99,6 +114,9 @@ export const state = {
             scaleBaseObjScale: 1,
             throwVelocity: new THREE.Vector3(),
             velHistory: [],
+            rawLmX: 0.5,
+            prevRawLmX: 0.5,
+            swipeArmed: false,
             releaseHold: 0,
             lostFrameCount: 0,
         },
@@ -126,12 +144,6 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.1;
 container.appendChild(renderer.domElement);
 
-export const controls = new OrbitControls(camera, renderer.domElement);
-controls.enableDamping = true;
-controls.dampingFactor = 0.06;
-controls.maxPolarAngle = Math.PI / 2 - 0.05;
-controls.minDistance = 3;
-controls.maxDistance = 30;
 
 // Lighting
 const ambient = new THREE.AmbientLight(0xffffff, 0.4);

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import {
-    state, scene, camera, controls, markerMesh, HAND_CONNECTIONS,
+    state, scene, camera, markerMesh, HAND_CONNECTIONS,
     LERP_HAND, MOVE_GAIN, SCALE_MIN, SCALE_MAX,
     canvasEl, canvasCtx
 } from './shared.js';
@@ -15,15 +15,7 @@ import {
 } from './interaction.js';
 import { updateGestureUI, notify, showError, dlog } from './ui.js';
 
-// ─────────────────────────────────────────────
-//  GLOBAL ERROR CATCH — displays on screen
-// ─────────────────────────────────────────────
-window.addEventListener('error', (e) => {
-    showError(e.error || e.message);
-});
-window.addEventListener('unhandledrejection', (e) => {
-    showError(e.reason);
-});
+// Global error handlers are registered in ui.js — no duplicates needed here.
 
 // ─────────────────────────────────────────────
 //  MEDIAPIPE RESULTS HANDLER
@@ -34,6 +26,9 @@ export function onResults(results) {
     canvasCtx.drawImage(results.image, 0, 0, canvasEl.width, canvasEl.height);
 
     try {
+        // During cinematic throw/return, we still process hand detection and draw
+        // skeletons, but skip all gesture ACTIONS (grab, point, fist, camera drag).
+        const cinematicLockout = (state.cameraState.mode === 'cinematic_throw' || state.cameraState.mode === 'returning');
         const hands = results.multiHandLandmarks || [];
         const handednessList = results.multiHandedness || [];
         const numHands = Math.min(hands.length, handednessList.length || hands.length);
@@ -116,204 +111,117 @@ export function onResults(results) {
             // sees a mirrored image. In a mirror, the physical left hand looks
             // like a right hand — so MediaPipe's handedness label is inverted.
             // We account for this by inverting the label→side mapping.
-            // Ensure camera matrix is fresh (could have moved via OrbitControls).
+            // Ensure camera matrix is fresh
             camera.updateMatrixWorld(true);
             const SPREAD_X = 16;
             const SPREAD_Y = 10;
             const BASE_DEPTH = -8;
             const reachZ = BASE_DEPTH + (lm[0].z * 20);
-            // Invert: MediaPipe "Left" → physical right hand → right side (+1)
-            const side = label === 'Left' ? 1 : -1;
+            
+            const side = finalLabel === 'Left' ? 1 : -1;
             const localWrist = new THREE.Vector3(
                 side * Math.abs(lm[0].x - 0.5) * SPREAD_X,
                 -(lm[0].y - 0.5) * SPREAD_Y,
                 reachZ
             );
-            const targetWorldWrist = localWrist.applyMatrix4(camera.matrixWorld);
-            targetWorldWrist.y = Math.max(0.5, targetWorldWrist.y);
-            handState.handPos.lerp(targetWorldWrist, LERP_HAND);
+            
+            const cs = state.cameraState;
+            
+            // If we are in cinematic tracking mode, leave the hands anchored in world space
+            // where they were before the camera flew away. We skip applying the camera matrix.
+            if (cs.mode === 'cinematic_throw' || cs.mode === 'returning') {
+                // Do not update targetWorldWrist; just let it lerp to whatever it was.
+                // Or better, don't update handPos at all so it stays perfectly frozen.
+            } else {
+                const targetWorldWrist = localWrist.clone().applyMatrix4(camera.matrixWorld);
+                if (isFinite(targetWorldWrist.x) && isFinite(targetWorldWrist.y) && isFinite(targetWorldWrist.z)) {
+                    // The hand hits the floor instead of clipping through. We don't hard clamp the 
+                    // target because we want it to feel like it presses flat against the ground.
+                    if (targetWorldWrist.y < 0.5) {
+                        targetWorldWrist.y = 0.5;
+                    }
+                    handState.handPos.lerp(targetWorldWrist, LERP_HAND);
+                }
+            }
 
             // Update 3D skeleton
-            updateHandSkeleton(lm, label, handState);
+            updateHandSkeleton(lm, finalLabel, handState);
 
             // Compute world points for pointing
             const worldPts = computeWorldPoints(lm, handState.handPos);
             handState.indexTipWorld.copy(worldPts[8]);
 
-            // ── POINT: Select ──
-            if (gesture === 'Point' && !handState.isGrabbing) {
-                const rc = new THREE.Raycaster();
-                const aimDir = handState.indexTipWorld.clone().sub(camera.position).normalize();
-                rc.set(camera.position, aimDir);
-                const hits = rc.intersectObjects(state.objects.map(o => o.mesh));
-                if (hits.length > 0) {
-                    const hitObj = state.objects.find(o => o.mesh === hits[0].object);
-                    state.pointerTarget = hitObj;
-                    state.markerMesh.visible = true;
-                    state.markerMesh.position.copy(hits[0].point);
-                    const normal = hits[0].face.normal.clone().transformDirection(hits[0].object.matrixWorld);
-                    if (normal.lengthSq() > 0.001) {
-                        state.markerMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1), normal.normalize());
-                    }
-                    if (state.selectedObject !== hitObj) {
-                        selectObject(hitObj);
-                    }
-                } else {
-                    // Only clear if no other hand is pointing
-                    const other = otherHand(label);
-                    if (!other.detected || other.gesture !== 'Point') {
-                        state.pointerTarget = null;
-                        state.markerMesh.visible = false;
-                    }
-                }
-            } else if (!handState.isGrabbing && handState.prevGesture === 'Point') {
-                const other = otherHand(label);
-                if (!other.detected || other.gesture !== 'Point') {
-                    state.pointerTarget = null;
-                    state.markerMesh.visible = false;
-                }
-            }
-
-            // ── PINCH: Grab ──
-            if (gesture === 'Pinch' && state.selectedObject && !handState.isGrabbing) {
-                startGrab(handState, label);
-            }
-
-            // ── FIST: Delete / Clear All ──
-            if (gesture === 'Fist' && !handState.isGrabbing) {
-                if (state.selectedObject) {
-                    removeObject(state.selectedObject);
-                    notify('deleted');
-                } else if (state.objects.length > 0) {
-                    [...state.objects].forEach(o => removeObject(o));
-                    notify('cleared all');
-                }
-            }
-
-            // Track velocity history for throw
-            if (handState.isGrabbing) {
-                handState.velHistory.push(handState.handPos.clone());
-                if (handState.velHistory.length > 10) handState.velHistory.shift();
-            }
+            // Track raw wrist X position for swipe detection (post-loop)
+            handState.prevRawLmX = handState.rawLmX;
+            handState.rawLmX = lm[0].x; // raw MediaPipe normalized x in [0,1]
         }
 
-        // ── MULTI-HAND MANIPULATION MODES ──
-        const leftHand = state.hands.Left;
-        const rightHand = state.hands.Right;
+        // ── STRICT TWO-HAND CAMERA SWIPE SYSTEM ──
+        // Only active if BOTH hands are detected.
+        const leftHand = state.hands.Left; // Physical Right hand (MediaPipe Left)
+        const rightHand = state.hands.Right; // Physical Left hand (MediaPipe Right)
 
-        // Determine which hands are grabbing
-        const bothGrabbing = leftHand.isGrabbing && rightHand.isGrabbing;
-        const grabHand = leftHand.isGrabbing ? leftHand : (rightHand.isGrabbing ? rightHand : null);
-        const other = grabHand ? otherHand(grabHand === leftHand ? 'Left' : 'Right') : null;
+        if (!cinematicLockout && leftHand.detected && rightHand.detected) {
+            const leftOpen = leftHand.gesture === 'Open';
+            const rightOpen = rightHand.gesture === 'Open';
 
-        // Isolate manipulation logic with its own error handler so transient math
-        // errors (NaN quaternions, degenerate vectors) don't cascade into the
-        // outer catch and hide both skeletons.
-        try {
-            if (grabHand && state.selectedObject) {
-                const obj = state.selectedObject;
-                const dt = 1 / 60;
+            // Check for valid, finite wrist coordinates
+            const leftX = Number(leftHand.rawLmX);
+            const leftPrevX = Number(leftHand.prevRawLmX);
+            const rightX = Number(rightHand.rawLmX);
+            const rightPrevX = Number(rightHand.prevRawLmX);
 
-                let targetPos;
-                if (bothGrabbing) {
-                    // DUAL-GRAB: follow the midpoint of both hands
-                    const midHand = new THREE.Vector3().add(leftHand.handPos).add(rightHand.handPos).multiplyScalar(0.5);
-                    const midBase = new THREE.Vector3().add(leftHand.moveBaseHand).add(rightHand.moveBaseHand).multiplyScalar(0.5);
-                    const midObj  = new THREE.Vector3().add(leftHand.moveBaseObj).add(rightHand.moveBaseObj).multiplyScalar(0.5);
-                    targetPos = midObj.clone().add(midHand.clone().sub(midBase).multiplyScalar(MOVE_GAIN));
-                } else {
-                    // SINGLE-GRAB: follow the grabbing hand
-                    targetPos = grabHand.moveBaseObj.clone().add(
-                        grabHand.handPos.clone().sub(grabHand.moveBaseHand).multiplyScalar(MOVE_GAIN)
-                    );
+            if (isFinite(leftX) && isFinite(leftPrevX) && leftOpen && !rightOpen) {
+                if (leftX < 0.35) {
+                    leftHand.swipeArmed = true;
                 }
-
-                const springPos = springUpdate(grabHand.springVel, obj.mesh.position, targetPos, dt);
-
-                // Apply to physics body
-                obj.body.position.set(springPos.x, springPos.y, springPos.z);
-                obj.body.velocity.setZero();
-
-                // --- Mode detection ---
-                const otherGesture = other ? other.gesture : 'None';
-
-                if (bothGrabbing) {
-                    // ── TRANSLATE + SCALE mode (both pinching) ──
-                    const d = leftHand.handPos.distanceTo(rightHand.handPos);
-                    // Use the average of both hands' base scales & distances
-                    const avgBaseDist = (leftHand.scaleBaseDist + rightHand.scaleBaseDist) / 2;
-                    const avgBaseScale = (leftHand.scaleBaseObjScale + rightHand.scaleBaseObjScale) / 2;
-                    const scaleFactor = avgBaseScale * (d / Math.max(0.01, avgBaseDist));
-                    const clamped = Math.max(SCALE_MIN, Math.min(SCALE_MAX, scaleFactor));
-                    obj.mesh.scale.setScalar(clamped);
-                } else if (other && other.detected && otherGesture === 'Open' && !other.isGrabbing) {
-                    // ── TRANSLATE + ROTATE mode (one pinches, other opens palm) ──
-                    const palmNrm = computePalmNormal(other.smoothedLm);
-                    const currentPalmNrm = new THREE.Vector3(palmNrm.x, palmNrm.y, palmNrm.z);
-                    // Initialize base if first frame in Open gesture
-                    if (other.rotBasePalmNrm.lengthSq() < 0.001 || other.prevGesture !== 'Open') {
-                        other.rotBasePalmNrm.copy(currentPalmNrm);
-                        other.rotBaseQuat.copy(obj.mesh.quaternion);
+                if (leftHand.swipeArmed && leftX > leftPrevX) {
+                    const deltaX = leftX - leftPrevX;
+                    if (isFinite(deltaX) && deltaX > 0.005) {
+                        const change = deltaX * 18.0;
+                        if (isFinite(change)) {
+                            state.cameraState.panVelocity.y -= change;
+                        }
                     }
-                    const q = new THREE.Quaternion().setFromUnitVectors(other.rotBasePalmNrm, currentPalmNrm);
-                    const rotQuat = new THREE.Quaternion().copy(other.rotBaseQuat).premultiply(q);
-                    obj.mesh.quaternion.slerp(rotQuat, 0.15);
-                    obj.body.quaternion.copy(obj.mesh.quaternion);
-                } else if (other && other.detected && !other.isGrabbing) {
-                    // Reset rotation base when not in Open gesture
-                    other.rotBasePalmNrm.set(0, 0, 0);
-                }
-                // else: TRANSLATE ONLY
-
-                // Sync mesh
-                obj.mesh.position.copy(obj.body.position);
-            }
-        } catch (manipErr) {
-            // Log manipulation errors but DON'T hide skeletons — they persist
-            // at their last valid pose until the next successful frame.
-            console.error('manipulation error (isolated, skeletons preserved):', manipErr);
-            showError(manipErr);
-        }
-
-        // --- Throw detection (pinch released) ---
-        for (const label of ['Left', 'Right']) {
-            const h = state.hands[label];
-            if (h.isGrabbing) {
-                if (h.gesture !== 'Pinch') {
-                    h.releaseHold = (h.releaseHold || 0) + 1;
-                    dlog('THROW', label, `releaseHold=${h.releaseHold} gesture=${h.gesture}`);
-                    // Require gesture != 'Pinch' for 3+ consecutive frames to release
-                    if (h.releaseHold >= 3) {
-                        const vel = computeThrowVelocity(h);
-                        releaseGrab(h, label, vel);
-                    }
-                } else {
-                    h.releaseHold = 0;
                 }
             } else {
-                h.releaseHold = 0;
+                leftHand.swipeArmed = false;
             }
+
+            if (isFinite(rightX) && isFinite(rightPrevX) && rightOpen && !leftOpen) {
+                if (rightX > 0.65) {
+                    rightHand.swipeArmed = true;
+                }
+                if (rightHand.swipeArmed && rightX < rightPrevX) {
+                    const deltaX = rightPrevX - rightX;
+                    if (isFinite(deltaX) && deltaX > 0.005) {
+                        const change = deltaX * 18.0;
+                        if (isFinite(change)) {
+                            state.cameraState.panVelocity.y += change;
+                        }
+                    }
+                }
+            } else {
+                rightHand.swipeArmed = false;
+            }
+
+            if (leftOpen && rightOpen) {
+                leftHand.swipeArmed = false;
+                rightHand.swipeArmed = false;
+            }
+        } else {
+            leftHand.swipeArmed = false;
+            rightHand.swipeArmed = false;
         }
 
         // --- Per-hand skeleton cleanup (debounced) ---
-        // CRITICAL: When any hand is grabbing, NEVER hide skeletons — freeze them at
-        // their last known position instead. This prevents MediaPipe tracking dropouts
-        // (common during pinch due to finger occlusion + low modelComplexity) from
-        // making both hands disappear mid-interaction.
-        const anyGrabbing = state.hands.Left.isGrabbing || state.hands.Right.isGrabbing;
         for (const label of ['Left', 'Right']) {
             const h = state.hands[label];
             if (!h.detected) {
-                if (anyGrabbing) {
-                    // Freeze skeleton at last known position instead of hiding.
-                    // Reset counter so cleanup doesn't trigger immediately when grab ends.
-                    h.lostFrameCount = 0;
-                } else {
-                    h.lostFrameCount = (h.lostFrameCount || 0) + 1;
-                    if (h.lostFrameCount >= 8) {
-                        dlog('SKEL-CLEANUP', label, `HIDE (lost ${h.lostFrameCount} frames)`);
-                        updateHandSkeleton(null, label, h);
-                    }
+                h.lostFrameCount = (h.lostFrameCount || 0) + 1;
+                if (h.lostFrameCount === 8) {
+                    dlog('SKEL-CLEANUP', label, `HIDE (lost ${h.lostFrameCount} frames)`);
+                    updateHandSkeleton(null, label, h);
                 }
             } else {
                 h.lostFrameCount = 0;
@@ -321,14 +229,9 @@ export function onResults(results) {
         }
 
         // --- Both-hands lost cleanup (debounced) ---
-        // Also suppressed during active grab for the same reason.
-        if (!anyHandDetected && !anyGrabbing) {
+        if (!anyHandDetected) {
             if (!state.handLostAt) state.handLostAt = Date.now();
             if (Date.now() - state.handLostAt > 500) {
-                for (const label of ['Left', 'Right']) {
-                    const h = state.hands[label];
-                    if (h.isGrabbing) forceReleaseGrab(h);
-                }
                 state.pointerTarget = null;
                 state.markerMesh.visible = false;
                 updateGestureUI(null, null, null);
@@ -348,21 +251,10 @@ export function onResults(results) {
         if (rightChip) rightChip.style.display = rightHand.detected ? 'inline-flex' : 'none';
 
     } catch (err) {
-        console.error('onResults error (supressed skeleton hide during grab):', err);
-        showError(err);
-        // CRITICAL: During active grab, DO NOT hide skeletons — they freeze at
-        // their last position instead. This prevents transient errors during pinch
-        // (e.g. from MediaPipe landmark dropout or edge-case math) from making
-        // both hands disappear mid-interaction. Only force-cleanup when idle.
-        if (!state.hands.Left.isGrabbing && !state.hands.Right.isGrabbing) {
-            for (const label of ['Left', 'Right']) {
-                const h = state.hands[label];
-                if (h.isGrabbing) forceReleaseGrab(h);
-                updateHandSkeleton(null, label, h);
-            }
-            controls.enabled = true;
-            state.pointerTarget = null;
-            state.markerMesh.visible = false;
+        const errMsg = err?.message || String(err);
+        if (errMsg !== onResults._lastErr) {
+            onResults._lastErr = errMsg;
+            console.warn('onResults error (once):', errMsg);
         }
     }
 

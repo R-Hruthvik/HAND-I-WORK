@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { state, SPRING_STIFFNESS, SPRING_DAMPING } from './shared.js';
+import { state, camera, SPRING_STIFFNESS, SPRING_DAMPING } from './shared.js';
 
 // ─────────────────────────────────────────────
 //  SPRING PHYSICS
@@ -62,24 +62,32 @@ export function computePalmNormal(lm) {
 }
 
 export function getHandOrientation(handPos) {
-    // Compute a quaternion so the hand's palm faces the sandbox (downward)
-    // and fingers point toward the scene center.
+    // Cinematic FPS HUD Hands:
+    // Hands point in the direction the camera is looking.
     // MediaPipe axes: +Y = finger dir, +Z = palm dir, +X = thumb side
-    // We map: MP+X → right, MP+Y → forward (toward center), MP+Z → down
-    const toCenter = new THREE.Vector3().subVectors(
-        new THREE.Vector3(0, 2, 0), handPos
-    );
-    if (toCenter.lengthSq() < 0.001) toCenter.set(0, 0, -1);
-    toCenter.normalize();
-    const forward = new THREE.Vector3(toCenter.x, 0, toCenter.z);
-    if (forward.lengthSq() < 0.01) forward.set(0, 0, -1);
-    forward.normalize();
+    // We map: MP+X → camera right, MP+Y → camera forward, MP+Z → camera down (negate up)
+    
+    const forward = new THREE.Vector3();
+    camera.getWorldDirection(forward);
+    
+    // We want the hand to point slightly inward to look natural (like holding something)
+    // but for now, straight forward aligns with the screen perfectly.
+    // Let's angle them slightly down and inward for a natural relaxed HUD pose.
+    // However, the cleanest mapping is just matching camera space perfectly.
+
+    // Up vector from camera
     const up = new THREE.Vector3(0, 1, 0);
-    const right = new THREE.Vector3().crossVectors(forward, up);
-    if (right.lengthSq() < 0.01) right.set(1, 0, 0);
-    right.normalize();
+    up.applyQuaternion(camera.quaternion);
+
+    const right = new THREE.Vector3().crossVectors(forward, up).normalize();
+
+    // The palm should face "down" relative to the camera, so MP+Z = -up
     const m = new THREE.Matrix4().makeBasis(right, forward, up.clone().negate());
-    return new THREE.Quaternion().setFromRotationMatrix(m);
+    const q = new THREE.Quaternion().setFromRotationMatrix(m);
+    if (isNaN(q.x) || isNaN(q.y) || isNaN(q.z) || isNaN(q.w)) {
+        return new THREE.Quaternion(); // Safe fallback identity quaternion
+    }
+    return q;
 }
 
 export function computeWorldPoints(lm, handPos) {

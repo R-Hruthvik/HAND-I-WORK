@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import {
-    state, scene, world, defaultMat, controls,
+    state, scene, camera, world, defaultMat,
     OBJECT_DEFS, THROW_VELOCITY_MULT
 } from './shared.js';
 import { getHand, otherHand, computePalmNormal } from './helpers.js';
@@ -159,6 +159,7 @@ export function startGrab(handState, label) {
     handState.moveBaseObj.copy(state.selectedObject.mesh.position);
     handState.springVel.set(0, 0, 0);
     handState.velHistory = [];
+    handState.releaseHold = 0;  // Critical: clear any leftover from previous grab
     dlog('GRAB', label, 'start on', state.selectedObject.type);
 
     // Store rotation base for open-palm mode
@@ -181,7 +182,7 @@ export function startGrab(handState, label) {
     state.selectedObject.body.angularVelocity.setZero();
 
     setObjVisualState(state.selectedObject, 'dragging');
-    controls.enabled = false;
+    // controls.enabled removed
 }
 
 export function releaseGrab(handState, label, velocity) {
@@ -193,7 +194,7 @@ export function releaseGrab(handState, label, velocity) {
     obj.body.updateMassProperties();
     obj.body.wakeUp();
 
-    if (velocity && velocity.lengthSq() > 0.5) {
+    if (velocity && velocity.lengthSq() > 35.0) {
         obj.body.velocity.set(velocity.x, velocity.y, velocity.z);
         obj.body.angularVelocity.set(
             (Math.random() - 0.5) * 2,
@@ -202,12 +203,20 @@ export function releaseGrab(handState, label, velocity) {
         );
         dlog('THROW', label, velocity.length().toFixed(2));
         notify('thrown!');
+        
+        // Trigger cinematic throw
+        state.cameraState.mode = 'cinematic_throw';
+        state.cameraState.throwTarget = obj;
+        state.cameraState.returnTimer = 0;
+        state.cameraState.dragStartPos.copy(camera.position);
+        state.cameraState.dragStartLookAt.copy(state.cameraState.lookAt);
     }
 
     setObjVisualState(obj, 'selected');
     handState.isGrabbing = false;
     handState.grabbedObject = null;
-    controls.enabled = true;
+    state._dualGrabActive = false;
+    // controls.enabled removed
 }
 
 export function forceReleaseGrab(handState) {
@@ -225,7 +234,7 @@ export function forceReleaseGrab(handState) {
     }
     handState.isGrabbing = false;
     handState.grabbedObject = null;
-    controls.enabled = true;
+    state._dualGrabActive = false;
 }
 
 export function computeThrowVelocity(handState) {

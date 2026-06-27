@@ -68,49 +68,42 @@ export function notify(msg) {
 }
 
 // ─────────────────────────────────────────────
-//  RATE-LIMITED FILE LOGGING ENGINE
+//  LIGHTWEIGHT LOGGING ENGINE
 // ─────────────────────────────────────────────
-const MAX_LOGS_PER_SECOND = 2;
-let logsSentInCurrentWindow = 0;
-let suppressedCount = 0;
 
-// Save original console methods to bypass hooks and prevent infinite recursion
-const originalConsoleLog = console.log;
-const originalConsoleError = console.error;
-const originalConsoleWarn = console.warn;
-
-// Rolling window reset every 1 second
-setInterval(() => {
-    if (suppressedCount > 0) {
-        sendToServer(`[SUPPRESSED] ${suppressedCount} duplicate/spam logs omitted in the last second`, 'WARN');
-        suppressedCount = 0;
-    }
-    logsSentInCurrentWindow = 0;
-}, 1000);
+// Keep a set of active errors to prevent showing the exact same error repeatedly (flooding)
+const activeErrors = new Set();
+// Keep track of rate limit for server logs
+let lastLogTime = 0;
+const SERVER_LOG_INTERVAL = 3000; // Only send to server at most once every 3 seconds
 
 function sendToServer(msg, tag = 'INFO') {
+    const now = Date.now();
+    if (now - lastLogTime < SERVER_LOG_INTERVAL) return; // Drop to prevent crash/stutter
+    lastLogTime = now;
+
     const timestamp = new Date().toISOString();
     const formattedLog = `[${timestamp}] [${tag}] ${msg}`;
-    
+
     fetch('http://localhost:3001/log', {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain' },
         body: formattedLog
-    }).catch(err => {
-        // Fallback directly to the original console warn to avoid infinite loop recursion
-        originalConsoleWarn.call(console, '[Logger Server Offline] Fallback log:', formattedLog);
+    }).catch(() => {
+        // Fail completely silently to prevent recursive crash if server is down
     });
 }
 
-// ─────────────────────────────────────────────
-//  ON-SCREEN ERROR DISPLAY
-// ─────────────────────────────────────────────
-let _errorTimer = null;
 export function showError(err) {
-    const el = document.getElementById('error-display');
     const msg = err?.message || String(err);
-    const stack = err?.stack || '';
     
+    // Only display and print unique errors to prevent spamming
+    if (activeErrors.has(msg)) return;
+    activeErrors.add(msg);
+    // Auto-remove from active errors set after 6 seconds
+    setTimeout(() => activeErrors.delete(msg), 6000);
+
+    const el = document.getElementById('error-display');
     if (el) {
         el.textContent = '⚠ ' + msg;
         el.style.display = 'block';
@@ -118,64 +111,14 @@ export function showError(err) {
         _errorTimer = setTimeout(() => { el.style.display = 'none'; }, 5000);
     }
 
-    // Log to standard browser console
-    originalConsoleError.call(console, '[showError]', err);
-
-    // Rate-limited send to file server
-    if (logsSentInCurrentWindow < MAX_LOGS_PER_SECOND) {
-        logsSentInCurrentWindow++;
-        sendToServer(`${msg}\n${stack}`, 'ERROR');
-    } else {
-        suppressedCount++;
-    }
+    console.error('[showError]', err);
+    sendToServer(`${msg}\n${err?.stack || ''}`, 'ERROR');
 }
 
-// ─────────────────────────────────────────────
-//  DEBUG LOGGER
-// ─────────────────────────────────────────────
 export function dlog(...args) {
     const msg = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
-    
-    // Log to standard developer console
-    originalConsoleLog.call(console, '[dlog]', ...args);
-
-    if (logsSentInCurrentWindow < MAX_LOGS_PER_SECOND) {
-        logsSentInCurrentWindow++;
-        sendToServer(msg, 'INFO');
-    } else {
-        suppressedCount++;
-    }
+    console.log('[dlog]', ...args);
+    sendToServer(msg, 'INFO');
 }
 
-// ─────────────────────────────────────────────
-//  GLOBAL ERROR HOOKS & CONSOLE INTERCEPTORS
-// ─────────────────────────────────────────────
-window.addEventListener('error', (e) => {
-    showError(e.error || e.message);
-});
-window.addEventListener('unhandledrejection', (e) => {
-    showError(e.reason);
-});
 
-// Intercept all manual console.error and console.warn calls
-console.error = function(...args) {
-    originalConsoleError.apply(console, args);
-    const msg = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
-    if (logsSentInCurrentWindow < MAX_LOGS_PER_SECOND) {
-        logsSentInCurrentWindow++;
-        sendToServer(msg, 'CONSOLE-ERROR');
-    } else {
-        suppressedCount++;
-    }
-};
-
-console.warn = function(...args) {
-    originalConsoleWarn.apply(console, args);
-    const msg = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
-    if (logsSentInCurrentWindow < MAX_LOGS_PER_SECOND) {
-        logsSentInCurrentWindow++;
-        sendToServer(msg, 'CONSOLE-WARN');
-    } else {
-        suppressedCount++;
-    }
-};

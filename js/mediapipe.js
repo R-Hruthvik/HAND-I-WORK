@@ -16,8 +16,8 @@ function startMediaPipe() {
         handsModel.setOptions({
             maxNumHands: 2,
             modelComplexity: 1,
-            minDetectionConfidence: 0.55,
-            minTrackingConfidence: 0.5,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.3, // Lowered from 0.5 — keeps tracking alive during fast/occluded moves
         });
         handsModel.onResults(onResults);
 
